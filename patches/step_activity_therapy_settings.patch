@@ -1,0 +1,312 @@
+diff --git a/Loop/Loop/Managers/LoopDataManager.swift b/Loop/Loop/Managers/LoopDataManager.swift
+index 90d26d2..67a3c11 100644
+--- a/Loop/Loop/Managers/LoopDataManager.swift
++++ b/Loop/Loop/Managers/LoopDataManager.swift
+@@ -938,6 +938,7 @@ extension LoopDataManager {
+ 
+         // Steps and data quality
+         row["step_fetch_status"] = stepActivityStore.lastFetchStatus
++        row["step_sensitivity_mgdl_per_1000"] = fmt(UserDefaults.standard.stepWalkingSensitivity)
+         if let model = stepActivityModel {
+             let recent = model.bins.filter { $0.start >= loopDate.addingTimeInterval(-TimeInterval(30 * 60)) }
+             let walking = recent.filter { $0.steps <= StepActivityModel.walkingMaxStepsPerBin }
+@@ -2847,6 +2848,9 @@ struct StepActivityModel {
+ 
+     let bins: [Bin]
+ 
++    /// Scales both pace kernels; 1.0 equals the default walking sensitivity of 11.7 mg/dL per 1,000 steps
++    var scale: Double = UserDefaults.standard.stepWalkingSensitivity / 11.7
++
+     private static func interpolate(_ kernel: [(minutes: Double, mgdL: Double)], at minutes: Double) -> Double {
+         guard minutes > 0, let last = kernel.last, minutes < last.minutes else {
+             return 0
+@@ -2872,7 +2876,7 @@ struct StepActivityModel {
+             }
+             let midpoint = bin.start.addingTimeInterval(Self.binInterval / 2)
+             let minutes = date.timeIntervalSince(midpoint) / 60
+-            total += bin.steps / 1000 * Self.interpolate(kernel, at: minutes)
++            total += bin.steps / 1000 * Self.interpolate(kernel, at: minutes) * scale
+         }
+         return max(total, Self.maximumEffect)
+     }
+@@ -2999,8 +3003,8 @@ final class StepActivityStore {
+ /// Appends study rows to monthly CSV files in Application Support/StepStudy (not visible in Files; exported from Settings)
+ final class StepStudyLogger {
+     static let shared = StepStudyLogger()
+-    static let schemaVersion = "1"
+-    static let patchVersion = "step-activity-1.1"
++    static let schemaVersion = "2"
++    static let patchVersion = "step-activity-1.2"
+ 
+     static let columns: [String] = {
+         var columns = [
+@@ -3020,7 +3024,7 @@ final class StepStudyLogger {
+         }
+         columns += [
+             "step_fetch_status", "steps_last30", "steps_walk_last30", "steps_brisk_last30", "steps_run_last30",
+-            "step_bins_last30", "activity_effect_now",
++            "step_bins_last30", "activity_effect_now", "step_sensitivity_mgdl_per_1000",
+             "motion_status", "motion_activity", "motion_confidence", "motion_start_utc",
+             "override", "override_insulin_needs", "override_target_low", "override_target_high", "premeal_active",
+             "isf_mgdl_per_u", "carb_ratio_g_per_u", "target_low", "target_high",
+diff --git a/Loop/Loop/Views/SettingsView+algorithmExperimentsSection.swift b/Loop/Loop/Views/SettingsView+algorithmExperimentsSection.swift
+index 5630151..6ae1854 100644
+--- a/Loop/Loop/Views/SettingsView+algorithmExperimentsSection.swift
++++ b/Loop/Loop/Views/SettingsView+algorithmExperimentsSection.swift
+@@ -43,7 +43,6 @@ public struct ExperimentRow: View {
+ public struct ExperimentsSettingsView: View {
+     @AppStorage(UserDefaults.Key.GlucoseBasedApplicationFactorEnabled.rawValue) private var isGlucoseBasedApplicationFactorEnabled = false
+     @AppStorage(UserDefaults.Key.IntegralRetrospectiveCorrectionEnabled.rawValue) private var isIntegralRetrospectiveCorrectionEnabled = false
+-    @AppStorage(UserDefaults.Key.StepActivityEffectEnabled.rawValue) private var isStepActivityEffectEnabled = false
+     var automaticDosingStrategy: AutomaticDosingStrategy
+ 
+     public var body: some View {
+@@ -73,10 +72,16 @@ public struct ExperimentsSettingsView: View {
+                         name: NSLocalizedString("Integral Retrospective Correction", comment: "Title of integral retrospective correction experiment"),
+                         enabled: isIntegralRetrospectiveCorrectionEnabled)
+                 }
+-                NavigationLink(destination: StepActivitySelectionView(isStepActivityEffectEnabled: $isStepActivityEffectEnabled)) {
+-                    ExperimentRow(
+-                        name: NSLocalizedString("Step Activity Effect", comment: "Title of step activity experiment"),
+-                        enabled: isStepActivityEffectEnabled)
++                NavigationLink(destination: StepActivitySelectionView()) {
++                    HStack {
++                        Text(NSLocalizedString("Step Study Log", comment: "Title of step study log screen"))
++                            .foregroundColor(.primary)
++                        Spacer()
++                        Image(systemName: "chevron.right")
++                            .foregroundColor(.secondary)
++                    }
++                    .padding()
++                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(.secondarySystemBackground)))
+                 }
+                 Spacer()
+             }
+@@ -94,6 +99,14 @@ extension UserDefaults {
+         case StepActivityEffectEnabled = "com.loopkit.algorithmExperiments.stepActivityEffectEnabled"
+     }
+ 
++    /// Peak mg/dL lowered per 1,000 walking-pace steps, set under Therapy Settings → Step Sensitivity
++    var stepWalkingSensitivity: Double {
++        guard object(forKey: "com.loopkit.stepActivity.walkingSensitivityMgdlPer1000") != nil else {
++            return 11.7
++        }
++        return min(max(double(forKey: "com.loopkit.stepActivity.walkingSensitivityMgdlPer1000"), 0), 20)
++    }
++
+     var stepActivityEffectEnabled: Bool {
+         get {
+             bool(forKey: Key.StepActivityEffectEnabled.rawValue) as Bool
+@@ -124,9 +137,8 @@ extension UserDefaults {
+ }
+ 
+ 
+-/// Custom fork: on/off switch for using step activity in dosing
++/// Custom fork: step study log export (the dosing switch and sensitivity live in Therapy Settings → Step Sensitivity)
+ public struct StepActivitySelectionView: View {
+-    @Binding var isStepActivityEffectEnabled: Bool
+     @State private var authorizationStatus = CMPedometer.authorizationStatus()
+     @State private var exportFiles: [URL] = []
+     @State private var isShowingExport = false
+@@ -135,9 +147,8 @@ public struct StepActivitySelectionView: View {
+     public var body: some View {
+         List {
+             Section {
+-                Toggle(NSLocalizedString("Use Step Activity in Dosing", comment: "Toggle title for step activity experiment"), isOn: $isStepActivityEffectEnabled)
+-            } footer: {
+-                Text(NSLocalizedString("Recent iPhone steps lower predicted glucose for about 90 minutes. Walking pace has the largest effect, brisk pace a smaller one, and running pace none. When off, the effect is still shown on the Predicted Glucose screen but does not affect dosing.", comment: "Step activity experiment description"))
++                Text(NSLocalizedString("Turn step dosing on or off and adjust its strength in Therapy Settings → Step Sensitivity.", comment: "Pointer to step sensitivity therapy setting"))
++                    .foregroundColor(.secondary)
+             }
+             Section {
+                 HStack {
+@@ -160,7 +171,7 @@ public struct StepActivitySelectionView: View {
+                 Text(NSLocalizedString("One row per loop cycle with forecasts with and without steps, each input's effect, step and motion data, overrides, settings, and dose recommendations. Files are monthly CSVs.", comment: "Step study log description"))
+             }
+         }
+-        .navigationTitle(NSLocalizedString("Step Activity Effect", comment: "Title of step activity experiment"))
++        .navigationTitle(NSLocalizedString("Step Study Log", comment: "Title of step study log screen"))
+         .sheet(isPresented: $isShowingExport) {
+             StepStudyShareSheet(items: exportFiles)
+         }
+diff --git a/LoopKit/LoopKitUI/Views/Settings Editors/TherapySettingsView.swift b/LoopKit/LoopKitUI/Views/Settings Editors/TherapySettingsView.swift
+index 1a11c62..dd35ad2 100644
+--- a/LoopKit/LoopKitUI/Views/Settings Editors/TherapySettingsView.swift	
++++ b/LoopKit/LoopKitUI/Views/Settings Editors/TherapySettingsView.swift	
+@@ -7,6 +7,7 @@
+ //
+ 
+ import AVFoundation
++import CoreMotion
+ import HealthKit
+ import LoopKit
+ import SwiftUI
+@@ -29,6 +30,10 @@ public struct TherapySettingsView: View {
+     private let mode: SettingsPresentationMode
+ 
+     @ObservedObject var viewModel: TherapySettingsViewModel
++
++    // Custom fork: step sensitivity (stored in UserDefaults, read by Loop's step activity model)
++    @AppStorage(StepSensitivitySettings.enabledKey) private var stepSensitivityEnabled = false
++    @AppStorage(StepSensitivitySettings.walkingSensitivityKey) private var walkingStepSensitivity = StepSensitivitySettings.defaultWalkingSensitivity
+         
+     private let actionButton: ActionButton?
+ 
+@@ -93,6 +98,9 @@ public struct TherapySettingsView: View {
+             cards.append(insulinModelSection)
+         }
+         cards.append(insulinSensitivitiesSection)
++        if mode == .settings {
++            cards.append(stepSensitivitySection)
++        }
+ 
+         return CardStack(cards: cards)
+     }
+@@ -384,6 +392,34 @@ extension TherapySettingsView {
+         }
+     }
+     
++    private var stepSensitivitySection: Card {
++        Card {
++            SectionWithTapToEdit(
++                isEnabled: true,
++                title: LocalizedString("Step Sensitivity", comment: "Title of step sensitivity therapy setting"),
++                descriptiveText: LocalizedString("How much recent walking lowers predicted glucose. When on, Loop includes it when dosing.", comment: "Descriptive text for step sensitivity therapy setting"),
++                destination: { dismiss in
++                    StepSensitivityEditor(glucoseUnit: glucoseUnit)
++                        .environment(\.dismissAction, dismiss)
++                },
++                content: {
++                    VStack(spacing: 0) {
++                        SectionDivider()
++                        HStack {
++                            Text(stepSensitivityEnabled
++                                 ? LocalizedString("On", comment: "Step sensitivity enabled")
++                                 : LocalizedString("Off", comment: "Step sensitivity disabled"))
++                            Spacer()
++                            Text(StepSensitivitySettings.formatted(StepSensitivitySettings.clamped(walkingStepSensitivity), unit: glucoseUnit))
++                                .foregroundColor(.secondary)
++                        }
++                        .padding(.vertical, 8)
++                    }
++                }
++            )
++        }
++    }
++
+     private var supportSection: some View {
+         Section {
+             NavigationLink(destination: DemoPlaceHolderView(appName: appName)) {
+@@ -654,3 +690,112 @@ fileprivate struct Disclosure: View {
+             .opacity(0.5)
+     }
+ }
++
++
++// MARK: Step sensitivity (custom fork)
++
++/// Shared keys and limits for the step sensitivity setting. Loop reads the same UserDefaults keys.
++public enum StepSensitivitySettings {
++    public static let enabledKey = "com.loopkit.algorithmExperiments.stepActivityEffectEnabled"
++    public static let walkingSensitivityKey = "com.loopkit.stepActivity.walkingSensitivityMgdlPer1000"
++    /// mg/dL lowered at peak per 1,000 walking-pace steps (estimated from the owner's data)
++    public static let defaultWalkingSensitivity = 11.7
++    /// Brisk-pace effect relative to walking pace (7.2 / 11.7 in the owner's data)
++    public static let briskRatio = 7.2 / 11.7
++    public static let range: ClosedRange<Double> = 0...20
++    public static let increment = 0.5
++
++    public static func clamped(_ value: Double) -> Double {
++        return min(max(value, range.lowerBound), range.upperBound)
++    }
++
++    public static func formatted(_ mgdlPer1000: Double, unit: HKUnit) -> String {
++        let value = HKQuantity(unit: .milligramsPerDeciliter, doubleValue: mgdlPer1000).doubleValue(for: unit)
++        let digits = unit == .milligramsPerDeciliter ? 1 : 2
++        return String(format: "%.\(digits)f %@ / 1,000 steps", value, unit == .milligramsPerDeciliter ? "mg/dL" : "mmol/L")
++    }
++}
++
++struct StepSensitivityEditor: View {
++    let glucoseUnit: HKUnit
++
++    @AppStorage(StepSensitivitySettings.enabledKey) private var isEnabled = false
++    @AppStorage(StepSensitivitySettings.walkingSensitivityKey) private var walkingSensitivity = StepSensitivitySettings.defaultWalkingSensitivity
++    @State private var authorizationStatus = CMPedometer.authorizationStatus()
++    private static let pedometer = CMPedometer()
++
++    var body: some View {
++        List {
++            Section {
++                Toggle(LocalizedString("Use Steps in Dosing", comment: "Toggle to include step sensitivity in dosing"), isOn: $isEnabled)
++            } footer: {
++                Text(LocalizedString("When off, the step effect is still shown on the Predicted Glucose screen but does not change dosing.", comment: "Footer for step sensitivity toggle"))
++            }
++
++            Section {
++                Stepper(value: $walkingSensitivity, in: StepSensitivitySettings.range, step: StepSensitivitySettings.increment) {
++                    HStack {
++                        Text(LocalizedString("Walking pace", comment: "Label for walking pace step sensitivity"))
++                        Spacer()
++                        Text(StepSensitivitySettings.formatted(StepSensitivitySettings.clamped(walkingSensitivity), unit: glucoseUnit))
++                            .foregroundColor(.secondary)
++                    }
++                }
++                HStack {
++                    Text(LocalizedString("Brisk pace", comment: "Label for brisk pace step sensitivity"))
++                    Spacer()
++                    Text(StepSensitivitySettings.formatted(StepSensitivitySettings.clamped(walkingSensitivity) * StepSensitivitySettings.briskRatio, unit: glucoseUnit))
++                        .foregroundColor(.secondary)
++                }
++                HStack {
++                    Text(LocalizedString("Running pace", comment: "Label for running pace step sensitivity"))
++                    Spacer()
++                    Text(LocalizedString("No effect", comment: "Running pace has no step effect"))
++                        .foregroundColor(.secondary)
++                }
++                Button(LocalizedString("Reset to Default", comment: "Reset step sensitivity to default")) {
++                    walkingSensitivity = StepSensitivitySettings.defaultWalkingSensitivity
++                }
++            } header: {
++                Text(LocalizedString("Peak Glucose Lowering", comment: "Header for step sensitivity values"))
++            } footer: {
++                Text(LocalizedString("The effect peaks about 30 minutes after the steps and is gone by 90 minutes. The total step effect is capped at 30 mg/dL. Set to 0 to turn the effect off entirely.", comment: "Footer for step sensitivity values"))
++            }
++
++            Section {
++                HStack {
++                    Text(LocalizedString("Motion & Fitness Access", comment: "Label for motion permission status"))
++                    Spacer()
++                    Text(statusText).foregroundColor(.secondary)
++                }
++                if authorizationStatus == .notDetermined {
++                    Button(LocalizedString("Allow Step Access", comment: "Button to request motion permission")) {
++                        requestAccess()
++                    }
++                }
++            } footer: {
++                Text(LocalizedString("Steps are read from this iPhone. Walks without your phone are not counted.", comment: "Footer for motion permission"))
++            }
++        }
++        .insetGroupedListStyle()
++        .navigationTitle(LocalizedString("Step Sensitivity", comment: "Title of step sensitivity editor"))
++    }
++
++    private var statusText: String {
++        switch authorizationStatus {
++        case .authorized: return LocalizedString("Allowed", comment: "Motion permission allowed")
++        case .denied: return LocalizedString("Denied (enable in iOS Settings)", comment: "Motion permission denied")
++        case .restricted: return LocalizedString("Restricted", comment: "Motion permission restricted")
++        default: return LocalizedString("Not requested", comment: "Motion permission not requested")
++        }
++    }
++
++    private func requestAccess() {
++        let now = Date()
++        Self.pedometer.queryPedometerData(from: now.addingTimeInterval(-60), to: now) { _, _ in
++            DispatchQueue.main.async {
++                authorizationStatus = CMPedometer.authorizationStatus()
++            }
++        }
++    }
++}

@@ -1,0 +1,172 @@
+diff --git a/Loop/Loop/Managers/LoopDataManager.swift b/Loop/Loop/Managers/LoopDataManager.swift
+index 67a3c11..67e761b 100644
+--- a/Loop/Loop/Managers/LoopDataManager.swift
++++ b/Loop/Loop/Managers/LoopDataManager.swift
+@@ -954,6 +954,8 @@ extension LoopDataManager {
+             }.joined(separator: ";")
+             if let start = glucose?.startDate {
+                 row["activity_effect_now"] = fmt(model.value(at: start))
++                row["step_bout_minutes"] = fmt(model.bout(at: start).minutes, 0)
++                row["step_effect_cap"] = fmt(model.maximumEffect(at: start), 0)
+             }
+         }
+ 
+@@ -2843,8 +2845,16 @@ struct StepActivityModel {
+         (0, 0), (10, -4), (20, -6.5), (30, -7.2), (45, -6), (60, -4), (75, -1.5), (90, 0)
+     ]
+ 
+-    /// Largest total downward effect allowed at any moment
+-    static let maximumEffect = -30.0
++    /// Minimum steps in a 5-minute bin for activity to count as continuing
++    static let activityMinStepsPerBin = 100.0
++    /// Consecutive quiet bins tolerated inside one bout of activity
++    static let maxQuietBins = 2
++    /// Minutes at which both kernels peak; the effect is held here while a bout continues
++    static let peakMinutes = 30.0
++    /// Cap at the start of a bout, and after `capRampMinutes` of continuous activity
++    static let baseMaximumEffect = -30.0
++    static let sustainedMaximumEffect = -60.0
++    static let capRampMinutes = 60.0
+ 
+     let bins: [Bin]
+ 
+@@ -2862,8 +2872,50 @@ struct StepActivityModel {
+         return 0
+     }
+ 
++    /// The current bout of activity at a date: how long it has run, and when it last had steps.
++    /// A bout survives up to `maxQuietBins` quiet bins, so a pause at a crossing does not end it.
++    func bout(at date: Date) -> (minutes: Double, lastActive: Date) {
++        var quiet = 0
++        var boutStart: Date?
++        var boutEnd: Date?
++        for bin in bins.filter({ $0.start <= date }).sorted(by: { $0.start > $1.start }) {
++            if bin.steps >= Self.activityMinStepsPerBin {
++                quiet = 0
++                if boutEnd == nil {
++                    boutEnd = min(bin.start.addingTimeInterval(Self.binInterval), date)
++                }
++                boutStart = bin.start
++            } else {
++                quiet += 1
++                if quiet > Self.maxQuietBins {
++                    break
++                }
++            }
++        }
++        guard let start = boutStart, let end = boutEnd, end > start else {
++            return (0, date)
++        }
++        return (end.timeIntervalSince(start) / 60, end)
++    }
++
++    /// Largest downward effect allowed at a date, widening with the length of the current bout
++    func maximumEffect(at date: Date) -> Double {
++        let ramp = min(1.0, bout(at: date).minutes / Self.capRampMinutes)
++        return Self.baseMaximumEffect + (Self.sustainedMaximumEffect - Self.baseMaximumEffect) * ramp
++    }
++
++    /// End of the most recent bin carrying meaningful steps at or before `date`
++    func lastActivityEnd(at date: Date) -> Date? {
++        return bins
++            .filter { $0.start <= date && $0.steps >= Self.activityMinStepsPerBin }
++            .map { min($0.start.addingTimeInterval(Self.binInterval), date) }
++            .max()
++    }
++
+     /// Cumulative activity effect (mg/dL, <= 0) at a given date
+     func value(at date: Date) -> Double {
++        let lastActive = lastActivityEnd(at: date)
++
+         var total = 0.0
+         for bin in bins where bin.steps > 0 {
+             let kernel: [(minutes: Double, mgdL: Double)]
+@@ -2875,10 +2927,22 @@ struct StepActivityModel {
+                 continue
+             }
+             let midpoint = bin.start.addingTimeInterval(Self.binInterval / 2)
+-            let minutes = date.timeIntervalSince(midpoint) / 60
+-            total += bin.steps / 1000 * Self.interpolate(kernel, at: minutes) * scale
++            let elapsed = date.timeIntervalSince(midpoint) / 60
++            guard elapsed > 0 else {
++                continue
++            }
++            // The effect is held at its peak while steps keep coming; decay restarts once they stop.
++            let effective: Double
++            if elapsed <= Self.peakMinutes {
++                effective = elapsed
++            } else if let lastActive = lastActive {
++                effective = min(Self.peakMinutes + max(0, date.timeIntervalSince(lastActive) / 60), elapsed)
++            } else {
++                effective = elapsed
++            }
++            total += bin.steps / 1000 * Self.interpolate(kernel, at: effective) * scale
+         }
+-        return max(total, Self.maximumEffect)
++        return max(total, maximumEffect(at: date))
+     }
+ 
+     func glucoseEffects(from start: Date, through end: Date) -> [GlucoseEffect] {
+@@ -3003,8 +3067,8 @@ final class StepActivityStore {
+ /// Appends study rows to monthly CSV files in Application Support/StepStudy (not visible in Files; exported from Settings)
+ final class StepStudyLogger {
+     static let shared = StepStudyLogger()
+-    static let schemaVersion = "2"
+-    static let patchVersion = "step-activity-1.2"
++    static let schemaVersion = "3"
++    static let patchVersion = "step-activity-2.0"
+ 
+     static let columns: [String] = {
+         var columns = [
+@@ -3025,6 +3089,7 @@ final class StepStudyLogger {
+         columns += [
+             "step_fetch_status", "steps_last30", "steps_walk_last30", "steps_brisk_last30", "steps_run_last30",
+             "step_bins_last30", "activity_effect_now", "step_sensitivity_mgdl_per_1000",
++            "step_bout_minutes", "step_effect_cap",
+             "motion_status", "motion_activity", "motion_confidence", "motion_start_utc",
+             "override", "override_insulin_needs", "override_target_low", "override_target_high", "premeal_active",
+             "isf_mgdl_per_u", "carb_ratio_g_per_u", "target_low", "target_high",
+diff --git a/Loop/Loop/Views/SettingsView+algorithmExperimentsSection.swift b/Loop/Loop/Views/SettingsView+algorithmExperimentsSection.swift
+index 6ae1854..bc2cae0 100644
+--- a/Loop/Loop/Views/SettingsView+algorithmExperimentsSection.swift
++++ b/Loop/Loop/Views/SettingsView+algorithmExperimentsSection.swift
+@@ -102,9 +102,9 @@ extension UserDefaults {
+     /// Peak mg/dL lowered per 1,000 walking-pace steps, set under Therapy Settings → Step Sensitivity
+     var stepWalkingSensitivity: Double {
+         guard object(forKey: "com.loopkit.stepActivity.walkingSensitivityMgdlPer1000") != nil else {
+-            return 11.7
++            return 16.0
+         }
+-        return min(max(double(forKey: "com.loopkit.stepActivity.walkingSensitivityMgdlPer1000"), 0), 20)
++        return min(max(double(forKey: "com.loopkit.stepActivity.walkingSensitivityMgdlPer1000"), 0), 25)
+     }
+ 
+     var stepActivityEffectEnabled: Bool {
+diff --git a/LoopKit/LoopKitUI/Views/Settings Editors/TherapySettingsView.swift b/LoopKit/LoopKitUI/Views/Settings Editors/TherapySettingsView.swift
+index dd35ad2..6573ede 100644
+--- a/LoopKit/LoopKitUI/Views/Settings Editors/TherapySettingsView.swift	
++++ b/LoopKit/LoopKitUI/Views/Settings Editors/TherapySettingsView.swift	
+@@ -698,11 +698,11 @@ fileprivate struct Disclosure: View {
+ public enum StepSensitivitySettings {
+     public static let enabledKey = "com.loopkit.algorithmExperiments.stepActivityEffectEnabled"
+     public static let walkingSensitivityKey = "com.loopkit.stepActivity.walkingSensitivityMgdlPer1000"
+-    /// mg/dL lowered at peak per 1,000 walking-pace steps (estimated from the owner's data)
+-    public static let defaultWalkingSensitivity = 11.7
++    /// mg/dL lowered at peak per 1,000 walking-pace steps (refit on 2026 data: 15.8 at 30 min, 16.5 at 60 min)
++    public static let defaultWalkingSensitivity = 16.0
+     /// Brisk-pace effect relative to walking pace (7.2 / 11.7 in the owner's data)
+     public static let briskRatio = 7.2 / 11.7
+-    public static let range: ClosedRange<Double> = 0...20
++    public static let range: ClosedRange<Double> = 0...25
+     public static let increment = 0.5
+ 
+     public static func clamped(_ value: Double) -> Double {
+@@ -759,7 +759,7 @@ struct StepSensitivityEditor: View {
+             } header: {
+                 Text(LocalizedString("Peak Glucose Lowering", comment: "Header for step sensitivity values"))
+             } footer: {
+-                Text(LocalizedString("The effect peaks about 30 minutes after the steps and is gone by 90 minutes. The total step effect is capped at 30 mg/dL. Set to 0 to turn the effect off entirely.", comment: "Footer for step sensitivity values"))
++                Text(LocalizedString("The effect peaks about 30 minutes after the steps. While you keep walking it holds at that peak; once you stop it fades over 90 minutes. The total is capped at 30 mg/dL, rising to 60 mg/dL after an hour of continuous walking. Set to 0 to turn the effect off entirely.", comment: "Footer for step sensitivity values"))
+             }
+ 
+             Section {
